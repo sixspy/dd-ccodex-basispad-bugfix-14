@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
-from locks import acquire_lock, release_lock
+from locks import FUNDING_SETTLE_GUARD, acquire_guard, acquire_lock, release_guard, release_lock
 from policies import assert_writable_role, settle_batch_code, unrealized_pnl
 
 router = APIRouter(prefix="/api/settle", tags=["settle"])
@@ -19,7 +19,6 @@ class BatchBody(BaseModel):
     note: str = ""
 
 
-# BUGFIX-14 埋雷：结算页把作废快照当成台账已清假绿
 @router.get("/batches")
 def list_batches(status: str | None = None, user=Depends(current_user)):
     sql = "SELECT * FROM settle_batches"
@@ -30,6 +29,51 @@ def list_batches(status: str | None = None, user=Depends(current_user)):
     sql += " ORDER BY id DESC"
     with connect() as conn:
         return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+
+@router.get("/funding-board")
+def funding_board(user=Depends(current_user)):
+    """结算台账体检：逐快照对账，禁止「快照 void ⇒ 台账已清」的假绿。
+
+    正常形态：快照 void ⇒ 其下无任何仍在账（accrued/settled）的台账；
+    台账 settled 而快照仍 accrued 是升正后的正常态，不算冲突。
+    仅两种判冲突并点名：
+      - 快照 void 却仍挂在账台账（费率锚点已丢，即历史埋雷形态）；
+      - 快照 settled 却仍挂 accrued 台账（结算未闭环）。
+    """
+    with connect() as conn:
+        snaps = conn.execute("SELECT * FROM funding_snapshots ORDER BY id").fetchall()
+        out = []
+        for s in snaps:
+            led = conn.execute(
+                "SELECT status, COUNT(*) c FROM funding_ledgers WHERE snapshot_id=? GROUP BY status",
+                (s["id"],),
+            ).fetchall()
+            counts = {r["status"]: r["c"] for r in led}
+            accrued = counts.get("accrued", 0)
+            settled = counts.get("settled", 0)
+            voided = counts.get("void", 0)
+            on_book = accrued + settled
+            issue = ""
+            consistent = True
+            if s["status"] == "void" and on_book:
+                consistent = False
+                issue = f"作废快照仍挂 {on_book} 条在账台账（accrued={accrued}, settled={settled}）"
+            elif s["status"] == "settled" and accrued:
+                consistent = False
+                issue = f"已结算快照仍挂 {accrued} 条未结算台账"
+            out.append(
+                {
+                    **dict(s),
+                    "ledger_total": accrued + settled + voided,
+                    "ledger_accrued": accrued,
+                    "ledger_settled": settled,
+                    "ledger_void": voided,
+                    "consistent": consistent,
+                    "issue": issue,
+                }
+            )
+        return out
 
 
 @router.get("/batches/{bid}")
@@ -117,10 +161,14 @@ def lock_batch(bid: int, user=Depends(require_roles("admin", "trader"))):
 
 @router.post("/batches/{bid}/promote")
 def promote_batch(bid: int, user=Depends(require_roles("admin"))):
-    """正式升正：同事务写 official；影子升正由题面另实现。"""
+    """正式升正：同事务写 official；影子升正由题面另实现。
+
+    与费率作废共用「已结算作废互斥」闸：抢败 409、整笔不写。
+    """
     assert_writable_role(user["role"])
     resource = f"settle:{bid}"
     with connect() as conn:
+        acquire_guard(conn, FUNDING_SETTLE_GUARD, user["token"], "settle_promote")
         acquire_lock(conn, resource, user["username"], "promote")
         try:
             row = conn.execute("SELECT * FROM settle_batches WHERE id=?", (bid,)).fetchone()
@@ -128,6 +176,13 @@ def promote_batch(bid: int, user=Depends(require_roles("admin"))):
                 raise HTTPException(404, "批次不存在")
             if row["status"] != "locked":
                 raise HTTPException(409, "仅 locked 可升正")
+            # 跨表闸：待结算台账所属快照若已被作废，禁止升正（费率锚点已丢）。
+            broken = conn.execute(
+                "SELECT 1 FROM funding_ledgers l JOIN funding_snapshots s ON s.id=l.snapshot_id"
+                " WHERE l.status='accrued' AND s.status='void' LIMIT 1"
+            ).fetchone()
+            if broken:
+                raise HTTPException(409, "存在作废快照仍挂未结算台账，禁止升正")
             # 旧官方降版
             conn.execute(
                 "UPDATE settle_batches SET official=0 WHERE official=1"
@@ -144,6 +199,7 @@ def promote_batch(bid: int, user=Depends(require_roles("admin"))):
             return {"ok": True, "status": "official", "official": 1}
         finally:
             release_lock(conn, resource, user["username"])
+            release_guard(conn, FUNDING_SETTLE_GUARD, user["token"])
             conn.commit()
 
 

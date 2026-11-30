@@ -23,6 +23,18 @@ window.FundingView = {
     async accrue(id) {
       try { await BasisAPI.accrueFunding(id); this.$emit("refresh"); }
       catch (e) { this.err = e.message; }
+    },
+    async voidSnap(id) {
+      this.err = "";
+      try { await BasisAPI.voidFunding(id); this.$emit("refresh"); }
+      catch (e) { this.err = e.message; }
+    },
+    ledgerState(snapId) {
+      const rows = (this.ledgers || []).filter((r) => r.snapshot_id === snapId);
+      if (rows.some((r) => r.status === "settled")) return "settled";
+      if (rows.length && rows.every((r) => r.status === "void")) return "void";
+      if (rows.some((r) => r.status === "accrued")) return "accrued";
+      return "none";
     }
   },
   template: `
@@ -43,12 +55,20 @@ window.FundingView = {
     <div class="panel">
       <h3>费率快照</h3>
       <table>
-        <thead><tr><th>编码</th><th>标的</th><th>费率</th><th>标记价</th><th>状态</th><th>操作</th></tr></thead>
+        <thead><tr><th>编码</th><th>标的</th><th>费率</th><th>标记价</th><th>状态</th><th>台账态</th><th>操作</th></tr></thead>
         <tbody>
           <tr v-for="r in snapshots" :key="r.id">
             <td>{{ r.code }}</td><td>{{ r.instrument_id }}</td><td>{{ r.rate }}</td><td>{{ r.mark_price }}</td>
-            <td>{{ r.status }}</td>
-            <td><button class="btn secondary" v-if="r.status==='draft'" @click="accrue(r.id)">正式计提</button></td>
+            <td><span class="tag" :class="r.status==='settled' ? 'ok' : (r.status==='void' ? 'bad' : 'warn')">{{ r.status }}</span></td>
+            <td>
+              <span class="tag" :class="ledgerState(r.id)==='settled' ? 'ok' : (ledgerState(r.id)==='none' ? '' : 'warn')">{{ ledgerState(r.id) }}</span>
+            </td>
+            <td>
+              <button class="btn secondary" v-if="r.status==='draft'" @click="accrue(r.id)">正式计提</button>
+              <button class="btn danger" v-if="ledgerState(r.id)!=='void' && r.status!=='void'"
+                :disabled="ledgerState(r.id)==='settled'" @click="voidSnap(r.id)"
+                :title="ledgerState(r.id)==='settled' ? '台账已结算，作废将被拒写' : '作废快照'">作废</button>
+            </td>
           </tr>
         </tbody>
       </table>

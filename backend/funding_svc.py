@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
-from locks import acquire_lock, release_lock
+from locks import FUNDING_SETTLE_GUARD, acquire_guard, acquire_lock, release_guard, release_lock
 from policies import assert_writable_role, funding_payment
 
 router = APIRouter(prefix="/api/funding", tags=["funding"])
@@ -123,22 +123,29 @@ def accrue_snapshot(sid: int, user=Depends(require_roles("admin", "trader"))):
 
 @router.post("/snapshots/{sid}/void")
 def void_snapshot(sid: int, user=Depends(require_roles("admin"))):
+    # 已结算作废互斥：与结算升正共用同一把闸，抢败（409）即整笔不写。
+    # 口径取甲：ledger 已 settled ⇒ 作废整笔拒写，快照与台账零改；
+    # 不走影子作废区，不混用乙路径。
     with connect() as conn:
-        snap = conn.execute("SELECT * FROM funding_snapshots WHERE id=?", (sid,)).fetchone()
-        if not snap:
-            raise HTTPException(404, "快照不存在")
-        if snap["status"] == "settled":
-            raise HTTPException(409, "已结算不可作废")
-        settled_led = conn.execute(
-            "SELECT 1 FROM funding_ledgers WHERE snapshot_id=? AND status='settled'", (sid,)
-        ).fetchone()
-        # BUGFIX-14 埋雷：void 只拦快照 settled 字面，未拦 ledger settled
-        if False and settled_led:
-            raise HTTPException(409, "台账已结算不可作废")
-        conn.execute("UPDATE funding_snapshots SET status='void' WHERE id=?", (sid,))
-        conn.execute(
-            "UPDATE funding_ledgers SET status='void' WHERE snapshot_id=?", (sid,)
-        )
-        audit(conn, user["username"], "void", "funding_snapshot", sid, snap["code"])
-        conn.commit()
-        return {"ok": True}
+        acquire_guard(conn, FUNDING_SETTLE_GUARD, user["token"], "funding_void")
+        try:
+            snap = conn.execute("SELECT * FROM funding_snapshots WHERE id=?", (sid,)).fetchone()
+            if not snap:
+                raise HTTPException(404, "快照不存在")
+            if snap["status"] in ("settled", "void"):
+                raise HTTPException(409, "快照已结算/已作废，不可作废")
+            # 跨表拦：快照列可能仍是 accrued，但批次升正已把台账置 settled。
+            settled_led = conn.execute(
+                "SELECT 1 FROM funding_ledgers WHERE snapshot_id=? AND status='settled'", (sid,)
+            ).fetchone()
+            if settled_led:
+                raise HTTPException(409, "台账已结算不可作废")
+            conn.execute("UPDATE funding_snapshots SET status='void' WHERE id=?", (sid,))
+            conn.execute(
+                "UPDATE funding_ledgers SET status='void' WHERE snapshot_id=?", (sid,)
+            )
+            audit(conn, user["username"], "void", "funding_snapshot", sid, snap["code"])
+            conn.commit()
+            return {"ok": True}
+        finally:
+            release_guard(conn, FUNDING_SETTLE_GUARD, user["token"])

@@ -22,9 +22,19 @@ def timeline(user=Depends(current_user)):
         ).fetchall():
             events.append(dict(r))
         for r in conn.execute(
-            "SELECT id, code, status, created_at, 'funding' AS kind FROM funding_snapshots ORDER BY id DESC LIMIT 20"
+            "SELECT fs.id, fs.code, fs.status, fs.created_at, 'funding' AS kind,"
+            " (SELECT COUNT(*) FROM funding_ledgers fl"
+            "   WHERE fl.snapshot_id=fs.id AND fl.status='settled') AS settled_ledgers"
+            " FROM funding_snapshots fs ORDER BY fs.id DESC LIMIT 20"
         ).fetchall():
-            events.append(dict(r))
+            e = dict(r)
+            # 时间线不得把「作废快照仍挂已结算台账」当成已清。
+            e["flag"] = (
+                "费率锚点丢失：作废快照仍挂已结算台账"
+                if e["status"] == "void" and e["settled_ledgers"]
+                else ""
+            )
+            events.append(e)
         for r in conn.execute(
             "SELECT id, code, status, created_at, 'settle' AS kind FROM settle_batches ORDER BY id DESC LIMIT 20"
         ).fetchall():

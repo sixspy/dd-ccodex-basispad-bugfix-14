@@ -1,8 +1,15 @@
 window.MarksView = {
-  props: ["rows", "mtm", "instruments"],
+  props: ["rows", "mtm", "instruments", "board"],
   emits: ["refresh"],
   data() {
     return { form: { instrument_id: "", mark: "", index_price: "" }, err: "" };
+  },
+  computed: {
+    anchorConflicts() {
+      return (this.board || []).filter(
+        (r) => r.consistent === false && r.status === "void"
+      );
+    },
   },
   methods: {
     async save() {
@@ -30,6 +37,20 @@ window.MarksView = {
       </div>
       <div class="row"><button class="btn" @click="save">写入</button></div>
       <div class="err" v-if="err">{{ err }}</div>
+    </div>
+    <div class="panel" v-if="anchorConflicts.length">
+      <h3>结算标记锚点告警 <span class="tag bad">{{ anchorConflicts.length }}</span></h3>
+      <p class="meta">下列作废快照仍挂已结算台账，其结算标记价已失去锚点，盯市对账不得据此判平。</p>
+      <table>
+        <thead><tr><th>快照</th><th>标的</th><th>快照标记价</th><th>已结算台账</th><th>体检</th></tr></thead>
+        <tbody>
+          <tr v-for="r in anchorConflicts" :key="r.id">
+            <td>{{ r.code }}</td><td>{{ r.instrument_id }}</td><td>{{ r.mark_price }}</td>
+            <td>{{ r.ledger_settled }}</td>
+            <td><span class="tag bad">{{ r.issue }}</span></td>
+          </tr>
+        </tbody>
+      </table>
     </div>
     <div class="panel">
       <h3>标记价</h3>
